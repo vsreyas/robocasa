@@ -158,6 +158,7 @@ class LeRobotSingleDataset(Dataset):
         transforms: ComposedModalityTransform | None = None,
         filter_key: str | None = None,
         filter_key_seed: int | None = 0,
+        subset_demos: Sequence[int] | None = None,
     ):
         """
         Initialize the dataset.
@@ -196,11 +197,20 @@ class LeRobotSingleDataset(Dataset):
         else:
             self.tag = embodiment_tag
 
-        self.subset_demos = get_subset_demos_filter_key(
-            filter_key, filter_key_seed, dataset_path
-        )
+        if subset_demos is not None:
+            self.subset_demos = subset_demos
+        else:
+            self.subset_demos = get_subset_demos_filter_key(
+                filter_key, filter_key_seed, dataset_path
+            )
         self._metadata = self._get_metadata(EmbodimentTag(self.tag))
         self._trajectory_ids, self._trajectory_lengths = self._get_trajectories()
+        if len(self._trajectory_ids) == 0:
+            raise ValueError(
+                f"Dataset at {dataset_path} has zero trajectories after filtering. "
+                f"filter_key={filter_key}, subset_demos has "
+                f"{len(subset_demos) if subset_demos is not None else 0} entries."
+            )
         self._all_steps = self._get_all_steps()
         self._modality_keys = self._get_modality_keys()
         self._delta_indices = self._get_delta_indices()

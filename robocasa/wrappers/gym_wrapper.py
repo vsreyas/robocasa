@@ -136,8 +136,10 @@ class RoboCasaGymEnv(gym.Env):
         camera_heights=None,
         enable_render=True,
         split="test",
+        eval_reset_controller=None,
         **kwargs,  # Accept additional kwargs
     ):
+        self._eval_reset_controller = eval_reset_controller
         self.key_converter = PandaOmronKeyConverter
         (
             _,
@@ -301,13 +303,79 @@ class RoboCasaGymEnv(gym.Env):
         if seed is not None:
             self.env.rng = np.random.default_rng(seed)
 
-        raw_obs = self.env.reset()
-        # return obs
+        if self._eval_reset_controller is not None:
+            reset_info = self._eval_reset_controller.prepare_reset()
+            mode = reset_info["mode"]
+
+            if mode == "exact_state_replay":
+                # Full deterministic replay: rebuild model from recorded XML,
+                # then restore exact MuJoCo state. This is the canonical
+                # robosuite playback pattern (see data_collection_wrapper.py).
+                self.env.set_ep_meta(reset_info["ep_meta"])
+                model_xml = self.env.edit_model_xml(reset_info["model_xml"])
+                self.env.reset_from_xml_string(model_xml)
+                self.env.sim.reset()
+                self.env.sim.set_state_from_flattened(reset_info["initial_state"])
+
+                # Apply object pose noise: perturb main object XY and orientation in qpos
+                # Free joint qpos layout: [x, y, z, qw, qx, qy, qz]
+                obj_noise = getattr(self._eval_reset_controller, '_object_pose_noise', 0.0)
+                obj_ori_noise = getattr(self._eval_reset_controller, '_object_ori_noise', 0.0)
+                if (obj_noise > 0.0 or obj_ori_noise > 0.0) and "obj" in self.env.objects:
+                    obj = self.env.objects["obj"]
+                    if obj.joints:
+                        joint_id = self.env.sim.model.joint_name2id(obj.joints[0])
+                        qpos_addr = self.env.sim.model.jnt_qposadr[joint_id]
+                        rng = self._eval_reset_controller._rng
+                        if obj_noise > 0.0:
+                            self.env.sim.data.qpos[qpos_addr:qpos_addr+2] += rng.uniform(
+                                -obj_noise, obj_noise, size=2
+                            )
+                        if obj_ori_noise > 0.0:
+                            # Apply random yaw rotation to the object quaternion
+                            yaw = rng.uniform(-obj_ori_noise, obj_ori_noise)
+                            cos_half = np.cos(yaw / 2)
+                            sin_half = np.sin(yaw / 2)
+                            # Z-axis rotation quaternion: [cos(θ/2), 0, 0, sin(θ/2)]
+                            dq = np.array([cos_half, 0.0, 0.0, sin_half])
+                            # Current quat: qpos[3:7] = [qw, qx, qy, qz]
+                            q = self.env.sim.data.qpos[qpos_addr+3:qpos_addr+7].copy()
+                            # Quaternion multiply: dq * q
+                            new_q = np.array([
+                                dq[0]*q[0] - dq[1]*q[1] - dq[2]*q[2] - dq[3]*q[3],
+                                dq[0]*q[1] + dq[1]*q[0] + dq[2]*q[3] - dq[3]*q[2],
+                                dq[0]*q[2] - dq[1]*q[3] + dq[2]*q[0] + dq[3]*q[1],
+                                dq[0]*q[3] + dq[1]*q[2] - dq[2]*q[1] + dq[3]*q[0],
+                            ])
+                            self.env.sim.data.qpos[qpos_addr+3:qpos_addr+7] = new_q
+
+                self.env.sim.forward()
+
+                # reset_from_xml_string skips _load_model (deterministic_reset),
+                # so fixture_refs and task-level references (self.cab, etc.) are
+                # stale. Rebuild them from ep_meta against the current fixtures.
+                ep_meta = reset_info["ep_meta"]
+                if hasattr(self.env, "fixture_refs") and "fixture_refs" in ep_meta:
+                    for ref_name, fxtr_name in ep_meta["fixture_refs"].items():
+                        if fxtr_name in self.env.fixtures:
+                            self.env.fixture_refs[ref_name] = self.env.fixtures[fxtr_name]
+                            # Also update task-level attribute (e.g. self.cab, self.counter)
+                            if hasattr(self.env, ref_name):
+                                setattr(self.env, ref_name, self.env.fixtures[fxtr_name])
+
+                self.env.unset_ep_meta()
+                raw_obs = self.env._get_observations(force_update=True)
+            else:
+                # fixture_pair_fresh_placement / fixture_pair_object_pool:
+                # set ep_meta to anchor scene config, then do a normal reset
+                self.env.set_ep_meta(reset_info["ep_meta"])
+                raw_obs = self.env.reset()
+                self.env.unset_ep_meta()
+        else:
+            raw_obs = self.env.reset()
+
         obs = self.get_observation(raw_obs)
-
-        info = {}
-        info["success"] = False
-
+        info = {"success": False}
         return obs, info
 
     def step(self, action_dict):
